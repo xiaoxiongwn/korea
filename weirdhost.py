@@ -4,6 +4,7 @@ import json
 import re
 import random
 import requests
+from urllib.parse import urlparse
 
 # 智能环境配置：仅在未设置时才应用默认值
 # 这样兼容 GitHub Actions 的 xvfb-run (会自动设置 DISPLAY) 和 Docker 环境
@@ -30,6 +31,7 @@ NUM = os.getenv("NUM")
 COOKIE = os.getenv("COOKIE")
 
 # 目标 URL
+LOGIN_URL = "https://hub.weirdhost.xyz/auth/login"
 URL_APP_PANEL = f"https://hub.weirdhost.xyz/server/{NUM}"
 # ===========================================
 
@@ -135,7 +137,51 @@ class WeirdHostRenewal:
                 return token
         except Exception as e:
             self.log(f"⚠️ Token扫描异常: {e}")
-        return None    
+        return None
+
+    def open_login_with_domain_check(self, sb, retries=3, reconnect_time=5):
+        """
+        打开登录页，并校验浏览器是否真的落在了目标域名（hub.weirdhost.xyz）上。
+
+        之前的代码打开登录页之后，不管三七二十一直接进入 Cloudflare 挑战检测、
+        再往下走到 add_cookie。如果这次打开页面时网络抖动、页面没有真正加载到
+        hub.weirdhost.xyz（比如卡在中间页、DNS 问题导致的错误页等），
+        后续 add_cookie 指定 domain="hub.weirdhost.xyz" 时，
+        因为当前文档域名和 Cookie 指定域名对不上，Chrome 就会直接抛出
+        invalid cookie domain，导致整个流程崩溃退出。
+
+        这里在打开登录页之后，额外校验一次当前页面域名，
+        域名不对就重新打开重试，而不是带着一个"假成功"往下走。
+        """
+        expected_host = urlparse(LOGIN_URL).netloc
+        last_error = None
+
+        for attempt in range(1, retries + 1):
+            try:
+                self.log(f"🔗 正在访问入口页面（第 {attempt}/{retries} 次）...")
+                sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=reconnect_time)
+                self.log("⏳ 等待页面 JS 渲染...")
+                time.sleep(5)
+
+                current_url = sb.get_current_url() or ""
+                current_host = urlparse(current_url).netloc
+
+                if current_host == expected_host:
+                    self.log("✅ 登录页面已打开，域名校验通过")
+                    return True
+                else:
+                    last_error = f"当前页面域名为「{current_host or '空'}」，与目标域名「{expected_host}」不符（当前地址：{current_url or '空'}）"
+                    self.log(f"⚠️ 登录页面打开后域名校验未通过：{last_error}")
+            except Exception as e:
+                last_error = e
+                self.log(f"⚠️ 打开登录页面失败：{e}")
+
+            if attempt < retries:
+                wait_time = 5 * attempt
+                self.log(f"⏳ {wait_time} 秒后重试...")
+                time.sleep(wait_time)
+
+        raise RuntimeError(f"登录页面连续 {retries} 次打开失败：{last_error}")
 
     def run(self):
         self.log("=" * 40)
@@ -167,11 +213,8 @@ class WeirdHostRenewal:
                 except:
                     self.log("⚠️ IP 检测跳过...")
 
-                # 2. 访问主页并注入 Cookie
-                self.log("🔗 正在访问入口页面...")
-                sb.uc_open_with_reconnect("https://hub.weirdhost.xyz/auth/login", reconnect_time=5)
-                self.log("⏳ 等待页面 JS 渲染...")
-                time.sleep(5)
+                # 2. 访问登录页面（带域名校验的重试，取代原来"打开就当成功"的写法）
+                self.open_login_with_domain_check(sb)
 
                 # 3. 全页Cloudflare挑战
                 self.log("⏳ 全页Cloudflare挑战")
@@ -192,7 +235,19 @@ class WeirdHostRenewal:
                     if not any(x in page_lower for x in cf_indicators):
                         self.log("✅Cloudflare验证已通过")
                         break
-                
+
+                # 3.5 注入 Cookie 前，再做一次域名兜底校验
+                #     （正常情况下 open_login_with_domain_check 已经保证过一次，
+                #      这里防的是 Cloudflare 挑战过程中页面被重定向到别的域名的极端情况）
+                current_url = sb.get_current_url() or ""
+                current_host = urlparse(current_url).netloc
+                expected_host = urlparse(LOGIN_URL).netloc
+                if current_host != expected_host:
+                    raise RuntimeError(
+                        f"注入 Cookie 前域名校验失败：当前页面域名为「{current_host or '空'}」，"
+                        f"与目标域名「{expected_host}」不符（当前地址：{current_url or '空'}），已中止本次续期"
+                    )
+
                 # 4. 注入Cookies
                 sb.add_cookie({
                     "name": "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d",
