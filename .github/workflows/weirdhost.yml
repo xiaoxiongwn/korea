@@ -55,7 +55,3 @@ jobs:
         # 使用 xvfb 运行以支持强力过人机验证模式
         xvfb-run -a python weirdhost.py
 
-
-
-
-        123
